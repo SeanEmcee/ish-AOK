@@ -9,7 +9,7 @@
 	url = https://github.com/emkey1/ish-AOK-rootfs.git
 [submodule "deps/smallclue"]
 	path = deps/smallclue
-	url = https://github.com/emkey1/smallclue.git
+	url = https://github.com/SeanEmcee/aok-smallclue.git
 [submodule "deps/bash"]
 	path = deps/bash
 	url = https://github.com/emkey1/bash.git

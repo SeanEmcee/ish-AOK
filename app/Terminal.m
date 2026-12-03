@@ -1434,4 +1434,4 @@ struct tty_driver_ops ios_tty_ops = {
     .input_unthrottle = ios_tty_input_unthrottle,
 };
 DEFINE_TTY_DRIVER(ios_console_driver, &ios_tty_ops, TTY_CONSOLE_MAJOR, 64);
-struct tty_driver ios_pty_driver = {.ops = &ios_tty_ops};
+struct tty_driver ios_pty_driver = {.ops = &ios_tty_ops, .app_local_auth = true};

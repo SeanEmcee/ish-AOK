@@ -1007,6 +1007,8 @@ smallclue_c_args = [
     # whether the HOST is Linux -- which it never is on an app build -- and
     # ask whether the capability is present, which is what they meant.
     '-DSMALLCLUE_HAVE_SHADOW_AUTH',
+    // Separate AOK host-session cache; do not enable PSCAL-only auth semantics.
+    '-DSMALLCLUE_AOK_SUDO_SESSION',
     # mount and umount, for the guest kernel, which is Linux whatever the host
     # is (src/mount_app.c; kernel/smallclue_glue.c supplies the two calls).
     # This is what lets a native-mode root reach a distro root beside it:

@@ -5,6 +5,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#endif
 
 #include "emu/fpenv.h"
 #include "kernel/errno.h"
@@ -18,6 +23,8 @@
 #include "kernel/native_libc.h"
 #include "kernel/native_syscall.h"
 #include "kernel/task.h"
+#include "kernel/mnt_ns.h"
+#include "kernel/sudo_session_cache.h"
 #include "fs/tty.h"
 #include "debug.h"
 #include "util/lockstats.h"
@@ -83,6 +90,114 @@ static int native_sudo_main(int argc, char *const argv[], char *const envp[]) {
     (void) envp;
     return native_suid_applet("sudo", argc, argv);
 }
+// Keep authenticated state in this host process, never in the guest filesystem
+// or checkpoint. Only a genuine app-owned foreground terminal may use it.
+// Authorization still runs in SmallCLUE before every cache check.
+#ifdef __APPLE__
+static pthread_mutex_t sudo_session_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct aok_sudo_session_cache sudo_sessions;
+
+static bool sudo_local_foreground(void) {
+    bool local = false;
+    lock(&ttys_lock, 0);
+    lock(&current->group->lock, 0);
+    struct tty *tty = current->group->tty;
+    pid_t_ pgid = current->group->pgid;
+    unlock(&current->group->lock);
+    if (tty != NULL) {
+        lock(&tty->lock, 0);
+        local = tty->driver && tty->driver->app_local_auth &&
+            !tty->hung_up && pgid > 0 && tty->fg_group == pgid;
+        unlock(&tty->lock);
+    }
+    unlock(&ttys_lock);
+    return local;
+}
+
+static bool sudo_session_scope(const char *user, unsigned char out[32]) {
+    const struct native_program *prog = native_program_running(current);
+    if (!current || !prog || prog->main != native_sudo_main ||
+        !current->fs || !current->group || current->uid == 0 ||
+        current->euid != 0 || current->user_ns != NULL ||
+        mnt_ns_or_init(current->mnt_ns) != &init_mnt_ns ||
+        current->pid_ns != NULL || !user || !*user)
+        return false;
+    struct stat root;
+    char path[MAX_PATH + 1];
+    if (nlibc_stat("/", &root) != 0 || root.st_uid != 0 ||
+        (root.st_mode & 022) || !S_ISDIR(root.st_mode) ||
+        fs_root_path(current->fs, path) != 0)
+        return false;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    CC_SHA256_Update(&ctx, &current->uid, sizeof(current->uid));
+    CC_SHA256_Update(&ctx, &root.st_dev, sizeof(root.st_dev));
+    CC_SHA256_Update(&ctx, &root.st_ino, sizeof(root.st_ino));
+    CC_SHA256_Update(&ctx, path, (CC_LONG)(strlen(path) + 1));
+    CC_SHA256_Update(&ctx, user, (CC_LONG)(strlen(user) + 1));
+    CC_SHA256_Final(out, &ctx);
+    return true;
+}
+
+static bool sudo_session_proof(const char *verifier, unsigned char out[32]) {
+    // The native crypt implementation currently supports SHA-crypt only.
+    // Locked, empty, removed or otherwise unsupported accounts cannot cache.
+    if (!verifier || (strncmp(verifier, "$5$", 3) &&
+                      strncmp(verifier, "$6$", 3)))
+        return false;
+    struct stat shadow;
+    if (nlibc_stat("/etc/shadow", &shadow) != 0 || shadow.st_uid != 0 ||
+        (shadow.st_mode & 022) || !S_ISREG(shadow.st_mode))
+        return false;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    CC_SHA256_Update(&ctx, &shadow.st_dev, sizeof(shadow.st_dev));
+    CC_SHA256_Update(&ctx, &shadow.st_ino, sizeof(shadow.st_ino));
+    CC_SHA256_Update(&ctx, verifier, (CC_LONG)(strlen(verifier) + 1));
+    CC_SHA256_Final(out, &ctx);
+    return true;
+}
+
+static bool sudo_session_apply(enum aok_sudo_session_op op,
+                               const char *user, const char *verifier) {
+    unsigned char scope[32], proof[32];
+    if (!sudo_session_scope(user, scope))
+        return false;
+    if (op != AOK_SUDO_REVOKE && !sudo_local_foreground())
+        return false;
+    const unsigned char *p = NULL;
+    if (op != AOK_SUDO_REVOKE && sudo_session_proof(verifier, proof))
+        p = proof;
+    pthread_mutex_lock(&sudo_session_lock);
+    bool ok = aok_sudo_cache_apply(&sudo_sessions, op, scope, p);
+    pthread_mutex_unlock(&sudo_session_lock);
+    return ok;
+}
+#endif
+
+bool aok_sudo_session_check(const char *user, const char *verifier) {
+#ifdef __APPLE__
+    return sudo_session_apply(AOK_SUDO_CHECK, user, verifier);
+#else
+    (void) user; (void) verifier;
+    return false;
+#endif
+}
+void aok_sudo_session_remember(const char *user, const char *verifier) {
+#ifdef __APPLE__
+    (void) sudo_session_apply(AOK_SUDO_REMEMBER, user, verifier);
+#else
+    (void) user; (void) verifier;
+#endif
+}
+void aok_sudo_session_invalidate(const char *user) {
+#ifdef __APPLE__
+    (void) sudo_session_apply(AOK_SUDO_REVOKE, user, NULL);
+#else
+    (void) user;
+#endif
+}
+
 static int native_su_main(int argc, char *const argv[], char *const envp[]) {
     (void) envp;
     return native_suid_applet("su", argc, argv);

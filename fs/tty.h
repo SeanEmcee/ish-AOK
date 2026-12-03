@@ -205,6 +205,8 @@ struct tty_driver {
     int major;
     struct tty **ttys;
     unsigned limit;
+    // Set only by the host app's interactive terminal driver, not guest PTYs.
+    bool app_local_auth;
 };
 
 #define DEFINE_TTY_DRIVER(name, driver_ops, _major, size) \
